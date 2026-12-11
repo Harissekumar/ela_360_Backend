@@ -12,6 +12,20 @@ class Settings(BaseSettings):
     GCP_PROJECT_ID: Optional[str] = None
     GEMINI_API_KEY: Optional[str] = None
     GEMINI_MODEL: str = "gemini-1.5-flash"
+    # Model for Scan a Bill (photo reading); falls back to GEMINI_MODEL.
+    GEMINI_BILL_MODEL: Optional[str] = None
+    # Tried once when the main bill model is busy (503/429) or cut off.
+    GEMINI_BILL_FALLBACK_MODEL: Optional[str] = "gemini-3.5-flash-lite"
+    # Thinking depth for bill reading: off / minimal / low / medium / high.
+    GEMINI_BILL_THINKING: str = "low"
+    GEMINI_BILL_MAX_OUTPUT_TOKENS: int = 8192
+    # Seconds to wait for one Gemini answer before retrying / falling back.
+    GEMINI_BILL_TIMEOUT_SECONDS: float = 50
+    # Claude reads the bill when Gemini is busy or does not answer (same
+    # prompt and extract_farm_bill tool). Leave the key empty to turn off.
+    CLAUDE_API_KEY: Optional[str] = None
+    CLAUDE_BILL_MODEL: str = "claude-haiku-5-5"
+    CLAUDE_BILL_TIMEOUT_SECONDS: float = 60
     
     # Database Settings (Default local SQLite for development; PostgreSQL asyncpg in production)
     DATABASE_URL: str = "sqlite+aiosqlite:///./financial_ledger.db"

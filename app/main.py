@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.db.session import Base, engine
+from app.routers.bills import router as bills_router
 from app.routers.transactions import router as transactions_router
 from app.routers.voice import router as voice_router
 
@@ -60,6 +61,7 @@ async def health_check():
 # Include v1 Routers
 app.include_router(voice_router, prefix="/api/v1")
 app.include_router(transactions_router, prefix="/api/v1")
+app.include_router(bills_router, prefix="/api/v1")
 
 
 @app.exception_handler(Exception)

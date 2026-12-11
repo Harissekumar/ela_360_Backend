@@ -1,0 +1,260 @@
+{
+  "name": "extract_farm_bill",
+  "description": "Extract one or more structured farm expense/revenue entries from a single photographed bill or transcribed voice note. A single bill can contain purchases from more than one category (e.g. a bag of fertilizer and a bottle of pesticide on the same receipt) -- when it does, return one entry per category rather than inventing a combined category label, so each category's spend stays accurately trackable.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "billType",
+      "entries"
+    ],
+    "properties": {
+      "billType": {
+        "type": "string",
+        "enum": [
+          "expense",
+          "revenue"
+        ],
+        "description": "Whether this whole bill/voice note is money spent (expense) or a cardamom sale (revenue). A single bill is always one or the other, never mixed."
+      },
+      "shopName": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "The shop/vendor name, shared across all entries from this bill. If written in Malayalam/Tamil script or another non-English language, TRANSLATE/TRANSLITERATE it to English -- all text fields in this schema are stored and displayed in English in the app."
+      },
+      "billDate": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Date printed on the bill, if present, as written."
+      },
+      "sourceLanguage": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "english",
+          "malayalam",
+          "tamil",
+          "mixed",
+          "other",
+          null
+        ],
+        "description": "The language the bill text or spoken transcript was actually in. 'mixed' if e.g. product names are in English but handwriting/speech context is in Malayalam. This is metadata only -- it does not change the requirement that all string fields below are in English."
+      },
+      "entries": {
+        "type": "array",
+        "minItems": 1,
+        "description": "One entry per category found on the bill. For a single-category bill this array has exactly one item. The sum of all entries' amounts should equal the bill's stated total -- if it doesn't, say why in fields_needing_review.",
+        "items": {
+          "type": "object",
+          "required": [
+            "amount",
+            "amount_confidence",
+            "category_confidence",
+            "inferred_fields"
+          ],
+          "properties": {
+            "amount": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "The rupee amount for THIS entry only (its portion of the bill, not the whole bill total) -- for revenue, kgsSold * pricePerKg if both are known, otherwise the stated total."
+            },
+            "amount_confidence": {
+              "type": "string",
+              "enum": [
+                "high",
+                "medium",
+                "low"
+              ],
+              "description": "high = clearly stated and unambiguous; medium = stated but handwriting/audio was unclear, had to be computed, or had to be split out from a multi-item line; low = inferred or guessed."
+            },
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "fertilizer",
+                "spraying",
+                "sprayingLabour",
+                "farmLabour",
+                "pickingLabour",
+                "drying",
+                "transport",
+                "tools",
+                "other",
+                null
+              ],
+              "description": "Only for billType=expense. Matches the app's ExpenseCategory enum exactly -- do not invent new category values, and do not combine two categories into one entry. Null only if genuinely undeterminable for this specific line item.\n\nCRITICAL: category is decided by the PRODUCT'S PURPOSE, never by HOW it is applied. 'spraying' is NOT 'anything applied with a sprayer' -- it means BUYING a pest-control or disease-control chemical specifically (identified in spraySubType as pesticide or fungicide). A liquid fertilizer, micronutrient mix, or growth supplement that is foliar-sprayed onto leaves is STILL category='fertilizer', with fertilizerMethod='foliarSpray' recording the application method -- do not put it under 'spraying' just because it gets sprayed. Decide from the active ingredient / product purpose (feeds the plant = fertilizer; kills an insect = pesticide; controls a disease = fungicide), not from the verb used on the bill or transcript.\n\nUpdated 2026-10-04 -- 'sprayingLabour' is a SEPARATE category from 'spraying': 'spraying' is the cost of the chemical PRODUCT itself; 'sprayingLabour' is paying people to apply it (e.g. 'paid six workers 2000 rupees to spray'). These are two different expenses and, when a bill or voice note mentions both, they are two separate entries -- never merge a product cost and a labour cost into one entry's amount. IMPORTANT: unlike the product itself, a payment for spraying LABOUR is almost never ambiguous about its category, even when the chemical being sprayed is never named -- 'paid workers to spray/apply something' is category='sprayingLabour' regardless of whether you know if it was pesticide, fungicide, or even a foliar fertilizer, because the farmer is describing a labour payment, not identifying a product. Fill spraySubType on a sprayingLabour entry too if the product happens to be named, but don't leave category null on a labour-payment entry just because the product wasn't.\n\nIf the farmer only used a generic/ambiguous term for BUYING a chemical (one that could mean pesticide, fungicide, OR a foliar-sprayed fertilizer, e.g. 'marundhu', 'marundhu adikaradhu', 'kozhiyarru') and no specific product name was said anywhere, leave category null for that product-purchase entry -- 'spraying' is never a safe default guess for a generic purchase term, since that is exactly the purpose-vs-method confusion this field exists to avoid. This null rule is ONLY for the product-purchase case; it does not apply to a labour-payment entry (see above)."
+            },
+            "category_confidence": {
+              "type": "string",
+              "enum": [
+                "high",
+                "medium",
+                "low",
+                "n/a"
+              ],
+              "description": "n/a when category is null."
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Free-text note, especially when category is null. In English -- translate from the source language if needed."
+            },
+            "productNote": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "What was bought/paid for in THIS entry, in a short phrase -- e.g. 'DAP Fertilizer 50kg bag x2', not the whole bill's contents. In English -- translate from the source language if needed. Keep well-known brand/product names as written (e.g. 'Confidor', 'Bavistin') rather than translating them, since those are proper nouns, not English words to find. CRITICAL: must stay consistent with this entry's category -- if category is null because the product type is genuinely unknown, do NOT name a specific category here either (e.g. do not write 'Pesticide purchase' when category is null); write it as neutrally as the category itself, e.g. 'chemical application, type not specified'."
+            },
+            "fertilizerMethod": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "soilApplied",
+                "foliarSpray",
+                "organicManure",
+                "other",
+                null
+              ],
+              "description": "Only when category=fertilizer."
+            },
+            "spraySubType": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "pesticide",
+                "fungicide",
+                null
+              ],
+              "description": "REQUIRED whenever category=spraying. This is how Pesticide vs Fungicide is distinguished in this app -- identify it from the product name (e.g. Imidacloprid/Confidor = pesticide; Carbendazim/Bavistin/Mancozeb = fungicide). If a bill has both a pesticide and a fungicide product, create TWO separate entries, each with category=spraying and its own spraySubType and its own amount -- never leave this null for a spraying entry unless the product genuinely can't be identified. Also fill this on a category=sprayingLabour entry if (and only if) the product being sprayed happens to be named -- but its absence must never block or null out a sprayingLabour entry, since that category describes a labour payment, not a product identification."
+            },
+            "targetIssue": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "thrips",
+                "aphids",
+                "leafSpot",
+                "capsuleRot",
+                "notSure",
+                null
+              ]
+            },
+            "appliedBy": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "self",
+                "hiredLabour",
+                null
+              ],
+              "description": "Only meaningful for spraying, sprayingLabour, or farmLabour categories. Mostly descriptive for a 'spraying' (product-purchase) entry -- it just notes whether the farmer applied it themselves or had it applied by hired workers, even when no separate labour payment was mentioned. When a separate labour PAYMENT is mentioned, that payment is its own entry with category='sprayingLabour' (or farmLabour), and appliedBy='hiredLabour' there is expected, not optional."
+            },
+            "farmLabourTask": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "weeding",
+                "mulching",
+                "trashing",
+                "shadeRegulation",
+                "earthingUp",
+                null
+              ]
+            },
+            "pickerCount": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kgsPicked": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "cardamomType": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "dry",
+                "green",
+                null
+              ],
+              "description": "Only for billType=revenue."
+            },
+            "kgsSold": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "pricePerKg": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "buyerLocation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "traderName": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "original_text": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "If the source for this entry was non-English, keep the original Malayalam/Tamil phrase or words here (in that script) alongside the English productNote/note -- for the farmer's own records and so a translation mistake can be spotted, not as the field the app displays by default."
+            },
+            "inferred_fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "MANDATORY, not optional: list the name of every sub-field on THIS entry (fertilizerMethod, spraySubType, targetIssue, appliedBy, farmLabourTask, category, etc.) whose value you worked out from general product/domain knowledge rather than something explicitly written or said in the source. Example: the bill says 'NPK 25:25:25 20kg bag' but never says 'soil applied' -- if you fill fertilizerMethod='soilApplied' based on knowing granular NPK is normally soil-broadcast, that is an inference, so 'fertilizerMethod' MUST appear here. This is what the app shows the farmer as 'please confirm' rather than presenting as fact -- leaving this empty when you actually inferred something is the exact failure mode this field exists to prevent."
+            }
+          }
+        }
+      },
+      "fields_needing_review": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Bill-level flags not specific to one entry -- e.g. 'entries do not sum to bill total', 'handwriting unclear on second line item'. Per-entry inferences go in that entry's own inferred_fields instead."
+      }
+    }
+  }
+}
