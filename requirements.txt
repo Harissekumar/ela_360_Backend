@@ -4,6 +4,7 @@ pydantic>=2.6.0
 pydantic-settings>=2.2.0
 sqlalchemy[asyncio]>=2.0.28
 asyncpg>=0.29.0
+alembic>=1.13,<2
 aiosqlite>=0.20.0
 google-genai>=0.1.1
 google-cloud-speech>=2.26.0

@@ -4,9 +4,10 @@ import logging
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.config import settings
-from app.db.session import Base, engine
+from app.db.session import engine
 from app.routers.bills import router as bills_router
 from app.routers.transactions import router as transactions_router
 from app.routers.voice import router as voice_router
@@ -19,15 +20,19 @@ logger = logging.getLogger("ela360_api")
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Lifespan context to initialize database schema and resources."""
-    logger.info("Initializing database tables for %s...", settings.PROJECT_NAME)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    logger.info("Database schema initialized successfully.")
-    yield
-    logger.info("Shutting down database connections...")
-    await engine.dispose()
+async def lifespan(_: FastAPI):
+    """Check database connectivity. Alembic manages schema changes separately."""
+    try:
+        async with engine.connect() as connection:
+            if connection.dialect.name == "postgresql":
+                revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                if revision is None:
+                    raise RuntimeError("Run Alembic migrations before starting FastAPI.")
+            else:
+                await connection.execute(text("SELECT 1"))
+        yield
+    finally:
+        await engine.dispose()
 
 
 app = FastAPI(

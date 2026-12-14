@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     CLAUDE_BILL_MODEL: str = "claude-haiku-5-5"
     CLAUDE_BILL_TIMEOUT_SECONDS: float = 60
     
-    # Database Settings (Default local SQLite for development; PostgreSQL asyncpg in production)
-    DATABASE_URL: str = "sqlite+aiosqlite:///./financial_ledger.db"
+    # Local credentials come from the ignored .env file.
+    DATABASE_URL: str = "postgresql+asyncpg://ela360_app@127.0.0.1:5432/ela360_db"
     
     # Firebase Authentication
     FIREBASE_PROJECT_ID: Optional[str] = None

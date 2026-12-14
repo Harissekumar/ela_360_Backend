@@ -1,4 +1,4 @@
-"""Async Database session configuration for PostgreSQL and SQLite."""
+"""Async PostgreSQL sessions, with SQLite available for isolated tests."""
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -12,8 +12,8 @@ from app.config import settings
 # Engine setup
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.APP_ENV == "development",
-    future=True,
+    pool_pre_ping=True,
+    hide_parameters=True,
 )
 
 # Async Session Factory

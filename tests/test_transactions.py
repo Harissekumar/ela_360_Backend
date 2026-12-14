@@ -11,10 +11,15 @@ from app.main import app
 
 @pytest_asyncio.fixture(autouse=True)
 async def setup_test_db():
-    """Ensure database tables exist before running integration tests."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield
+    """Use Alembic-managed PostgreSQL or bootstrap the isolated SQLite fixture."""
+    if engine.dialect.name == "sqlite":
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+    try:
+        yield
+    finally:
+        # pytest gives each async test a new event loop.
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

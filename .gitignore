@@ -65,3 +65,11 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local database backups
+backup/
+backups/
+*.bak
+*.backup
+*.dump
+*.sql.gz
