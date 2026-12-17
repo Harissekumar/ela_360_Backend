@@ -40,8 +40,9 @@ class Settings(BaseSettings):
     # Auction prices
     PRICE_REFRESH_MINUTES: int = 120  # 0 = off (use Cloud Scheduler in production)
 
-    # Weather
+    # Weather & Geo
     GOOGLE_WEATHER_API_KEY: Optional[str] = None
+    GOOGLE_MAPS_API_KEY: Optional[str] = None
     WEATHER_CACHE_MINUTES: int = 60   # re-fetch from Google after this many minutes
 
     # Business Logic Rules

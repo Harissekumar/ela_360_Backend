@@ -9,9 +9,10 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.db.session import engine
-from app.db import price_models, weather_models  # noqa: F401 — register tables with Base
+from app.db import geo_models, price_models, weather_models  # noqa: F401 — register tables with Base
 from app.db.session import Base
 from app.routers.bills import router as bills_router
+from app.routers.geo import router as geo_router
 from app.routers.prices import router as prices_router
 from app.routers.transactions import router as transactions_router
 from app.routers.voice import router as voice_router
@@ -75,6 +76,7 @@ async def health_check():
 app.include_router(voice_router, prefix="/api/v1")
 app.include_router(transactions_router, prefix="/api/v1")
 app.include_router(bills_router, prefix="/api/v1")
+app.include_router(geo_router, prefix="/api/v1")
 app.include_router(prices_router, prefix="/api/v1")
 app.include_router(weather_router, prefix="/api/v1")
 

@@ -257,15 +257,17 @@ async def test_api_returns_weather(clean_weather, monkeypatch):
     assert set(body["tips"]) == {"spraying", "drying", "fertilizer"}
 
 
-async def test_api_without_a_key_says_so(clean_weather, monkeypatch):
+async def test_api_without_a_key_uses_openmeteo(clean_weather, monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_WEATHER_API_KEY", None)
+    monkeypatch.setattr(ws, "fetch_google", FakeGoogle(dry_day()))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/api/v1/weather/farm", params={"lat": KUMILY[0], "lng": KUMILY[1]})
-    assert r.status_code == 503
-    assert r.json()["detail"]["code"] == "weather_not_configured"
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body["tips"]) == {"spraying", "drying", "fertilizer"}
 
 
-async def test_api_rejects_a_missing_pin(clean_weather):
+async def test_api_rejects_missing_params(clean_weather):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.get("/api/v1/weather/farm", params={"lat": 0, "lng": 0})
+        r = await c.get("/api/v1/weather/farm")  # no lat/lng
     assert r.status_code == 422

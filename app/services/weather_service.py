@@ -1,15 +1,14 @@
-"""Fetches farm weather using two sources:
-  - Google Weather API (currentConditions:lookup) — current snapshot, used when
-    GOOGLE_WEATHER_API_KEY is set.  Google's forecast endpoints are not yet live
-    (forecastHours / forecastDays return 404 for all API keys), so we cannot use
-    Google alone.
-  - Open-Meteo — free hourly + daily forecast used for the farm tips (spraying,
-    drying, fertilizer), chart, and 5-day view.  No key required.
-The combined response matches the WeatherReport shape Flutter expects.
+"""Fetches farm weather using Google Weather API (currentConditions) and
+Open-Meteo (hourly + daily forecast). Both sources return data in a unified
+Google API shape; `normalize` converts them to our internal format.
+
+If GOOGLE_WEATHER_API_KEY is not set, only Open-Meteo is used (source="openmeteo").
+Forecast results are cached per ~1 km grid cell (lat/lng floored to 2 dp).
 """
 import json
 import logging
-from datetime import datetime, timezone, timedelta
+import math
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -24,98 +23,62 @@ logger = logging.getLogger(__name__)
 _OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 _GOOGLE_CURRENT_URL = "https://weather.googleapis.com/v1/currentConditions:lookup"
 
-# IST = UTC+5:30, no DST — fixed offset avoids tzdata package dependency.
 _IST_OFFSET = timedelta(hours=5, minutes=30)
 _IST = timezone(_IST_OFFSET)
 _IST_STR = "+05:30"
 
 _CACHE_MINUTES_DEFAULT = 30
+_MAX_STALE_HOURS = 6
 
 
-def _cache_minutes() -> int:
-    return getattr(settings, "WEATHER_CACHE_MINUTES", _CACHE_MINUTES_DEFAULT)
+class WeatherSourceError(Exception):
+    pass
 
 
 # ---------------------------------------------------------------------------
-# WMO weather code → app WeatherKind string
+# Grid cell
 # ---------------------------------------------------------------------------
 
-def _wmo_condition(code: Optional[int]) -> str:
-    if code is None:
+def grid_cell(lat: float, lng: float) -> tuple[str, float, float]:
+    """Floor lat/lng to 2 dp (~1 km cell). Returns (key, lat_g, lng_g)."""
+    lat_g = math.floor(lat * 100) / 100
+    lng_g = math.floor(lng * 100) / 100
+    key = f"{lat_g:.2f},{lng_g:.2f}"
+    return key, lat_g, lng_g
+
+
+# ---------------------------------------------------------------------------
+# Condition mapping
+# ---------------------------------------------------------------------------
+
+def condition_group(kind: Optional[str]) -> str:
+    """Google condition type string → app WeatherKind."""
+    if not kind:
         return "other"
-    if code == 0 or code == 1:
+    k = kind.upper()
+    if k in {"CLEAR", "MOSTLY_CLEAR", "SUNNY"}:
         return "clear"
-    if code == 2:
+    if k in {"PARTLY_CLOUDY", "PARTLY_CLEAR"}:
         return "partlyCloudy"
-    if code == 3 or code in (45, 48):
+    if k in {"MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "FOG", "FOGGY", "HAZE"}:
         return "cloudy"
-    if code in (51, 53, 55, 56, 57, 61):
+    if "LIGHT_RAIN" in k or k in {"DRIZZLE", "LIGHT_DRIZZLE", "DRIZZLE_AND_FOG"}:
         return "lightRain"
-    if code in (63, 80, 81):
-        return "rain"
-    if code in (65, 67, 82):
+    if "VERY_HEAVY" in k or "EXTREME" in k or "MODERATE_TO_HEAVY" in k:
         return "heavyRain"
-    if code in (95, 96, 99):
+    if "HEAVY" in k:
+        return "heavyRain"
+    if "RAIN" in k or "SHOWER" in k or k in {"SHOWERS"}:
+        return "rain"
+    if "THUNDER" in k or "LIGHTNING" in k or "STORM" in k or k in {"HAIL", "SQUALL"}:
         return "thunder"
-    if code in (71, 73, 75, 77, 85, 86):
-        return "other"
+    if "WIND" in k:
+        return "windy"
     return "other"
 
 
 # ---------------------------------------------------------------------------
-# Fetch from Google Weather API (currentConditions only — forecast not live yet)
-# ---------------------------------------------------------------------------
-
-async def _fetch_google_current(lat: float, lng: float) -> Optional[dict]:
-    """Return Google currentConditions dict, or None if no key / request fails."""
-    api_key = getattr(settings, "GOOGLE_WEATHER_API_KEY", None)
-    if not api_key:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(
-                _GOOGLE_CURRENT_URL,
-                params={"location.latitude": lat, "location.longitude": lng, "key": api_key},
-            )
-            if resp.status_code == 200:
-                return resp.json()
-            logger.warning("Google currentConditions returned %s", resp.status_code)
-    except Exception as exc:
-        logger.warning("Google currentConditions fetch failed: %s", exc)
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Fetch from Open-Meteo
-# ---------------------------------------------------------------------------
-
-async def _fetch_open_meteo(lat: float, lng: float) -> dict:
-    params = {
-        "latitude": lat,
-        "longitude": lng,
-        "hourly": (
-            "temperature_2m,relativehumidity_2m,apparent_temperature,"
-            "precipitation_probability,precipitation,weathercode,"
-            "windspeed_10m,windgusts_10m"
-        ),
-        "daily": (
-            "temperature_2m_max,temperature_2m_min,"
-            "precipitation_probability_max,precipitation_sum,weathercode"
-        ),
-        "current_weather": "true",
-        "timezone": "Asia/Calcutta",
-        "forecast_days": 5,
-        "past_days": 1,  # for rain last 24 h
-        "windspeed_unit": "kmh",
-    }
-    async with httpx.AsyncClient(timeout=8) as client:
-        resp = await client.get(_OPEN_METEO_URL, params=params)
-        resp.raise_for_status()
-        return resp.json()
-
-
-# ---------------------------------------------------------------------------
-# Transform Open-Meteo → WeatherReport (the shape Flutter expects)
+# Normalize Google-shaped API data → internal format
 # ---------------------------------------------------------------------------
 
 def _fmt_ist(local_str: str) -> str:
@@ -126,184 +89,128 @@ def _fmt_ist(local_str: str) -> str:
     return s + _IST_STR
 
 
-def _parse_ist(local_str: str) -> datetime:
-    """Parse an Open-Meteo local time string as IST datetime."""
-    return datetime.fromisoformat(_fmt_ist(local_str))
+def _parse_ist(ist_str: str) -> datetime:
+    return datetime.fromisoformat(ist_str)
 
 
-def _zip_hourly(raw: dict) -> list[dict]:
-    h = raw.get("hourly", {})
-    times = h.get("time", [])
-    return [
-        {
-            "time": times[i],
-            "tempC": h.get("temperature_2m", [None] * len(times))[i],
-            "feelsLikeC": h.get("apparent_temperature", [None] * len(times))[i],
-            "humidity": h.get("relativehumidity_2m", [None] * len(times))[i],
-            "rainChance": h.get("precipitation_probability", [0] * len(times))[i] or 0,
-            "rainMm": h.get("precipitation", [0] * len(times))[i] or 0.0,
-            "windKph": h.get("windspeed_10m", [0] * len(times))[i] or 0.0,
-            "gustKph": h.get("windgusts_10m", [0] * len(times))[i] or 0.0,
-            "code": h.get("weathercode", [0] * len(times))[i],
-        }
-        for i in range(len(times))
-    ]
+def _qpf_mm(qpf: dict) -> float:
+    if not qpf:
+        return 0.0
+    qty = float(qpf.get("quantity") or 0)
+    unit = (qpf.get("unit") or "MILLIMETERS").upper()
+    return round(qty * 25.4, 2) if "INCH" in unit else qty
 
 
-def _zip_daily(raw: dict) -> list[dict]:
-    d = raw.get("daily", {})
-    times = d.get("time", [])
-    return [
-        {
-            "date": times[i],
-            "maxC": d.get("temperature_2m_max", [None] * len(times))[i],
-            "minC": d.get("temperature_2m_min", [None] * len(times))[i],
-            "rainChance": d.get("precipitation_probability_max", [0] * len(times))[i] or 0,
-            "rainMm": d.get("precipitation_sum", [0] * len(times))[i] or 0.0,
-            "code": d.get("weathercode", [0] * len(times))[i],
-        }
-        for i in range(len(times))
-    ]
+def _displaydate_to_str(dd: dict) -> str:
+    return f"{dd['year']:04d}-{dd['month']:02d}-{dd['day']:02d}"
 
 
-def build_report(raw: dict, now: datetime, google_current: Optional[dict] = None) -> dict:
-    now_ist = now.astimezone(_IST)
-    all_hours = _zip_hourly(raw)
-    all_days = _zip_daily(raw)
+def normalize(current: dict, hourly: dict, daily: dict) -> dict:
+    """Google-shaped inputs → internal data dict consumed by build_response."""
+    forecast_hours = (hourly or {}).get("forecastHours") or []
+    if not forecast_hours:
+        raise WeatherSourceError("No hourly forecast data available")
 
-    # Hours from now onwards (up to 24 future hours).
-    future_hours = []
-    for h in all_hours:
-        t = _parse_ist(h["time"])
-        if t >= now_ist:
-            future_hours.append(h)
-        if len(future_hours) >= 24:
-            break
+    # --- Hours ---
+    hours_out = []
+    for h in forecast_hours:
+        dd = h.get("displayDateTime", {})
+        time_str = f"{dd.get('year', 2000):04d}-{dd.get('month', 1):02d}-{dd.get('day', 1):02d}T{dd.get('hours', 0):02d}:00"
+        rain_pct = int((h.get("precipitation") or {}).get("probability", {}).get("percent") or 0)
+        rain_mm = _qpf_mm((h.get("precipitation") or {}).get("qpf") or {})
+        wind_spd = float(((h.get("wind") or {}).get("speed") or {}).get("value") or 0)
+        wind_gst = float(((h.get("wind") or {}).get("gust") or {}).get("value") or 0)
+        hours_out.append({
+            "time": _fmt_ist(time_str),
+            "tempC": round(float((h.get("temperature") or {}).get("degrees") or 0), 1),
+            "humidity": int(h.get("relativeHumidity") or 0),
+            "rainChance": rain_pct,
+            "rainMm": rain_mm,
+            "windKph": round(wind_spd, 1),
+            "gustKph": round(wind_gst, 1),
+            "thunderPct": int(h.get("thunderstormProbability") or 0),
+            "condition": condition_group((h.get("weatherCondition") or {}).get("type")),
+        })
 
-    # Mark spray-ok on each hour.
-    for h in future_hours:
-        t = _parse_ist(h["time"])
-        h["sprayOk"] = (
-            h["rainChance"] <= _SPRAY_MAX_RAIN_PCT
-            and h["gustKph"] <= _SPRAY_MAX_GUST_KPH
-            and _SPRAY_MIN_HOUR <= t.hour < _SPRAY_MAX_HOUR
+    # --- Days ---
+    days_out = []
+    for d in (daily or {}).get("forecastDays") or []:
+        dd = d.get("displayDate", {})
+        date_str = _displaydate_to_str(dd)
+        day_fc = d.get("daytimeForecast") or {}
+        night_fc = d.get("nighttimeForecast") or {}
+        rain_pct = int((day_fc.get("precipitation") or {}).get("probability", {}).get("percent") or 0)
+        rain_mm = (
+            _qpf_mm((day_fc.get("precipitation") or {}).get("qpf") or {})
+            + _qpf_mm((night_fc.get("precipitation") or {}).get("qpf") or {})
         )
+        days_out.append({
+            "date": date_str,
+            "maxC": round(float((d.get("maxTemperature") or {}).get("degrees") or 0), 1),
+            "minC": round(float((d.get("minTemperature") or {}).get("degrees") or 0), 1),
+            "rainChance": rain_pct,
+            "rainMm": round(rain_mm, 1),
+            "condition": condition_group((day_fc.get("weatherCondition") or {}).get("type")),
+            "humidity": int(day_fc.get("relativeHumidity") or 0),
+        })
 
-    # Daily: skip today if it's the past-day entry, keep 5 days from today.
-    today_str = now_ist.strftime("%Y-%m-%d")
-    future_days = [d for d in all_days if d["date"] >= today_str][:5]
+    # --- Current ---
+    rain_last_24h = 0.0
+    cur_time_str = None
+    cur_temp = 0.0
+    cur_feels = 0.0
+    cur_cond = "other"
+    cur_hum = 0
+    cur_wind = 0.0
+    cur_gust = 0.0
+    cur_rain_chance = 0
+    has_google_current = False
 
-    # Rain last 24 h: sum past hours.
-    cutoff_ago = now_ist - timedelta(hours=24)
-    rain_last_24h = sum(
-        h["rainMm"]
-        for h in all_hours
-        if cutoff_ago <= _parse_ist(h["time"]) <= now_ist
-    )
-
-    # Current conditions: prefer Google currentConditions (live, more precise),
-    # fall back to blending Open-Meteo current_weather + nearest hourly slot.
-    nearest = future_hours[0] if future_hours else {}
-    if google_current:
-        # Google currentConditions response shape
-        gc = google_current
-        def _g(node, *keys, default=0):
-            for k in keys:
-                node = (node or {}).get(k) if isinstance(node, dict) else None
-            return node if node is not None else default
-
-        current_time_raw = gc.get("currentTime", now_ist.strftime("%Y-%m-%dT%H:%M:%SZ"))
-        # currentTime is in UTC ISO format; convert to IST string
+    if current and current.get("currentTime"):
+        has_google_current = True
+        raw_time = current["currentTime"]
         try:
-            ct_utc = datetime.fromisoformat(current_time_raw.replace("Z", "+00:00"))
+            ct_utc = datetime.fromisoformat(raw_time.replace("Z", "+00:00").split(".")[0] + "+00:00")
             ct_ist = ct_utc.astimezone(_IST)
-            current_time_str = _fmt_ist(ct_ist.strftime("%Y-%m-%dT%H:%M"))
+            cur_time_str = _fmt_ist(ct_ist.strftime("%Y-%m-%dT%H:%M"))
         except (ValueError, AttributeError):
-            current_time_str = _fmt_ist(now_ist.strftime("%Y-%m-%dT%H:%M"))
-
-        gc_condition_raw = _g(gc, "weatherCondition", "type", default=None)
-        # Google condition types → app WeatherKind
-        _GC_MAP = {
-            "CLEAR": "clear", "MOSTLY_CLEAR": "clear", "SUNNY": "clear",
-            "PARTLY_CLOUDY": "partlyCloudy", "MOSTLY_CLOUDY": "cloudy",
-            "CLOUDY": "cloudy", "OVERCAST": "cloudy", "FOG": "cloudy",
-            "LIGHT_RAIN": "lightRain", "DRIZZLE": "lightRain",
-            "RAIN": "rain", "SHOWERS": "rain",
-            "HEAVY_RAIN": "heavyRain", "HEAVY_SHOWERS": "heavyRain",
-            "THUNDERSTORM": "thunder", "THUNDER": "thunder",
-            "WINDY": "windy",
-        }
-        gc_condition = _GC_MAP.get((gc_condition_raw or "").upper(), "other")
-
-        current = {
-            "time": current_time_str,
-            "tempC": round(float(_g(gc, "temperature", "degrees")), 1),
-            "feelsLikeC": round(float(_g(gc, "feelsLikeTemperature", "degrees") or _g(gc, "temperature", "degrees")), 1),
-            "condition": gc_condition,
-            "humidity": int(_g(gc, "relativeHumidity", default=nearest.get("humidity", 0))),
-            "windKph": round(float(_g(gc, "wind", "speed", "value")), 1),
-            "gustKph": round(float(_g(gc, "wind", "gust", "value") or _g(gc, "wind", "speed", "value")), 1),
-            "rainChance": int(_g(gc, "precipitation", "probability", "percent", default=nearest.get("rainChance", 0))),
-        }
-        logger.info("weather: current snapshot from Google Weather API")
-    else:
-        cw = raw.get("current_weather", {})
-        current = {
-            "time": _fmt_ist(cw.get("time", now_ist.strftime("%Y-%m-%dT%H:%M"))),
-            "tempC": round(float(cw.get("temperature", nearest.get("tempC", 0))), 1),
-            "feelsLikeC": round(float(nearest.get("feelsLikeC") or cw.get("temperature", 0)), 1),
-            "condition": _wmo_condition(cw.get("weathercode", nearest.get("code"))),
-            "humidity": int(nearest.get("humidity") or 0),
-            "windKph": round(float(cw.get("windspeed", nearest.get("windKph", 0))), 1),
-            "gustKph": round(float(nearest.get("gustKph") or cw.get("windspeed", 0)), 1),
-            "rainChance": int(nearest.get("rainChance", 0)),
-        }
-
-    # Build output hours / days (convert codes to condition strings).
-    out_hours = [
-        {
-            "time": _fmt_ist(h["time"]),
-            "tempC": round(float(h["tempC"] or 0), 1),
-            "rainChance": int(h["rainChance"]),
-            "rainMm": round(float(h["rainMm"]), 2),
-            "condition": _wmo_condition(h["code"]),
-            "windKph": round(float(h["windKph"]), 1),
-            "gustKph": round(float(h["gustKph"]), 1),
-            "sprayOk": h["sprayOk"],
-        }
-        for h in future_hours
-    ]
-    out_days = [
-        {
-            "date": d["date"],
-            "maxC": round(float(d["maxC"] or 0), 1),
-            "minC": round(float(d["minC"] or 0), 1),
-            "rainChance": int(d["rainChance"]),
-            "rainMm": round(float(d["rainMm"]), 1),
-            "condition": _wmo_condition(d["code"]),
-        }
-        for d in future_days
-    ]
-
-    spraying = _compute_spraying(future_hours, now_ist)
-    drying = _compute_drying(future_hours, now_ist)
-    fertilizer = _compute_fertilizer(future_hours, out_days, now_ist)
-    warnings = _compute_warnings(future_hours, now_ist)
+            cur_time_str = None
+        cur_temp = round(float((current.get("temperature") or {}).get("degrees") or 0), 1)
+        feels_src = current.get("feelsLikeTemperature") or current.get("temperature") or {}
+        cur_feels = round(float(feels_src.get("degrees") or cur_temp), 1)
+        cur_cond = condition_group((current.get("weatherCondition") or {}).get("type"))
+        cur_hum = int(current.get("relativeHumidity") or 0)
+        cur_wind = round(float(((current.get("wind") or {}).get("speed") or {}).get("value") or 0), 1)
+        cur_gust = round(float(((current.get("wind") or {}).get("gust") or {}).get("value") or cur_wind), 1)
+        cur_rain_chance = int((current.get("precipitation") or {}).get("probability", {}).get("percent") or 0)
+        history_qpf = ((current.get("currentConditionsHistory") or {}).get("qpf") or {})
+        rain_last_24h = float(history_qpf.get("quantity") or 0)
+    elif hours_out:
+        first = hours_out[0]
+        cur_time_str = first["time"]
+        cur_temp = first["tempC"]
+        cur_feels = first["tempC"]
+        cur_cond = first["condition"]
+        cur_hum = first["humidity"]
+        cur_wind = first["windKph"]
+        cur_gust = first["gustKph"]
+        cur_rain_chance = first["rainChance"]
 
     return {
-        "isSample": False,
-        "fetchedAtLocal": _fmt_ist(now_ist.strftime("%Y-%m-%dT%H:%M")),
-        "current": current,
-        "rainLast24hMm": round(rain_last_24h, 1),
-        "hours": out_hours,
-        "days": out_days,
-        "tips": {
-            "spraying": spraying,
-            "drying": drying,
-            "fertilizer": fertilizer,
+        "_googleCurrent": has_google_current,
+        "current": {
+            "time": cur_time_str or (hours_out[0]["time"] if hours_out else ""),
+            "tempC": cur_temp,
+            "feelsLikeC": cur_feels,
+            "condition": cur_cond,
+            "humidity": cur_hum,
+            "windKph": cur_wind,
+            "gustKph": cur_gust,
+            "rainChance": cur_rain_chance,
+            "rainLast24hMm": rain_last_24h,
         },
-        "warnings": warnings,
-        "officialWarnings": [],
+        "hours": hours_out,
+        "days": days_out,
     }
 
 
@@ -324,49 +231,75 @@ _DRY_MAX_HOUR = 16
 
 _FERT_MAX_RAIN_MM_48H = 10.0
 
+_RAIN_HEAVY_MM = 25.0
+_RAIN_VERY_HEAVY_MM = 115.5
+_GUST_WARNING_KPH = 40.0
+_THUNDER_MIN_PCT = 40
+
 
 def _compute_spraying(hours: list[dict], now_ist: datetime) -> dict:
     cutoff = now_ist + timedelta(hours=48)
     today_str = now_ist.strftime("%Y-%m-%d")
-    tomorrow_str = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
+    now_floored = now_ist.replace(minute=0, second=0, microsecond=0)
 
-    run = 0
-    good_start: Optional[datetime] = None
+    spray_hours = []
     for h in hours:
         t = _parse_ist(h["time"])
-        if t < now_ist or t >= cutoff:
-            continue
-        ok = (
-            h["rainChance"] <= _SPRAY_MAX_RAIN_PCT
-            and h["gustKph"] <= _SPRAY_MAX_GUST_KPH
-            and _SPRAY_MIN_HOUR <= t.hour < _SPRAY_MAX_HOUR
-        )
-        if ok:
-            run += 1
-            if run == 1:
-                good_start = t
-            if run >= _SPRAY_WINDOW_HRS:
-                window_end = t + timedelta(hours=1)
-                day = "today" if good_start.strftime("%Y-%m-%d") == today_str else "tomorrow"
-                return {
-                    "status": "good",
-                    "day": day,
-                    "windowStart": _fmt_ist(good_start.strftime("%Y-%m-%dT%H:%M")),
-                    "windowEnd": _fmt_ist(window_end.strftime("%Y-%m-%dT%H:%M")),
-                }
-        else:
-            run = 0
-            good_start = None
-
-    for h in hours:
-        t = _parse_ist(h["time"])
-        if t < now_ist or t >= cutoff:
+        if t < now_floored or t >= cutoff:
             continue
         if _SPRAY_MIN_HOUR <= t.hour < _SPRAY_MAX_HOUR:
-            reason = "rain" if h["rainChance"] > _SPRAY_MAX_RAIN_PCT else "wind"
-            return {"status": "bad", "day": "today", "reason": reason, "nextWindowStart": None}
+            ok = (h["rainChance"] <= _SPRAY_MAX_RAIN_PCT and
+                  h["gustKph"] <= _SPRAY_MAX_GUST_KPH)
+            spray_hours.append((t, ok, h))
 
-    return {"status": "bad", "day": "later", "reason": "rain", "nextWindowStart": None}
+    today_spray = [(t, ok, h) for t, ok, h in spray_hours if t.strftime("%Y-%m-%d") == today_str]
+    has_today_daylight = bool(today_spray)
+
+    best_start = best_end = None
+    run_start = run_end = None
+    run_len = 0
+    for t, ok, h in spray_hours:
+        if ok:
+            if run_start is None:
+                run_start = t
+            run_len += 1
+            run_end = t
+        else:
+            if run_len >= _SPRAY_WINDOW_HRS:
+                best_start = run_start
+                best_end = run_end + timedelta(hours=1)
+                break
+            run_start = run_end = None
+            run_len = 0
+    if run_len >= _SPRAY_WINDOW_HRS and best_start is None:
+        best_start = run_start
+        best_end = run_end + timedelta(hours=1)
+
+    if best_start is not None:
+        day_label = "today" if best_start.strftime("%Y-%m-%d") == today_str else "tomorrow"
+        if not has_today_daylight or day_label == "today":
+            return {
+                "status": "good", "day": day_label,
+                "windowStart": _fmt_ist(best_start.strftime("%Y-%m-%dT%H:%M")),
+                "windowEnd": _fmt_ist(best_end.strftime("%Y-%m-%dT%H:%M")),
+            }
+        else:
+            reason = _spray_bad_reason(today_spray)
+            return {
+                "status": "bad", "day": "today", "reason": reason,
+                "nextWindowStart": _fmt_ist(best_start.strftime("%Y-%m-%dT%H:%M")),
+            }
+
+    reason = _spray_bad_reason(today_spray) if today_spray else "rain"
+    day = "today" if has_today_daylight else "tomorrow"
+    return {"status": "bad", "day": day, "reason": reason, "nextWindowStart": None}
+
+
+def _spray_bad_reason(spray_hours: list) -> str:
+    for _, ok, h in spray_hours:
+        if not ok and h["rainChance"] > _SPRAY_MAX_RAIN_PCT:
+            return "rain"
+    return "wind"
 
 
 def _compute_drying(hours: list[dict], now_ist: datetime) -> dict:
@@ -374,11 +307,11 @@ def _compute_drying(hours: list[dict], now_ist: datetime) -> dict:
     tomorrow_str = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
 
     for day_label, day_str in [("today", today_str), ("tomorrow", tomorrow_str)]:
-        window = [
-            h for h in hours
-            if h["time"][:10] == day_str
-            and _DRY_MIN_HOUR <= _parse_ist(h["time"]).hour < _DRY_MAX_HOUR
-        ]
+        window = []
+        for h in hours:
+            t = _parse_ist(h["time"])
+            if t.strftime("%Y-%m-%d") == day_str and _DRY_MIN_HOUR <= t.hour < _DRY_MAX_HOUR:
+                window.append(h)
         if not window:
             continue
         max_rain = max(h["rainChance"] for h in window)
@@ -418,58 +351,295 @@ def _compute_fertilizer(hours: list[dict], days: list[dict], now_ist: datetime) 
     return result
 
 
-def _compute_warnings(hours: list[dict], now_ist: datetime) -> list[dict]:
+def _compute_warnings(hours: list[dict], days: list[dict], now_ist: datetime) -> list[dict]:
     cutoff_24h = now_ist + timedelta(hours=24)
+    today_str = now_ist.strftime("%Y-%m-%d")
+
     rain_24h = 0.0
-    thunder_pct = 0
-    thunder_start: Optional[str] = None
     gust_max = 0.0
     gust_start: Optional[str] = None
+    thunder_pct = 0
+    thunder_start: Optional[str] = None
 
     for h in hours:
         t = _parse_ist(h["time"])
         if t < now_ist or t >= cutoff_24h:
             continue
         rain_24h += h.get("rainMm", 0)
-        if h.get("condition") == "thunder" or _wmo_condition(h.get("code")) == "thunder":
-            if h["rainChance"] > thunder_pct:
-                thunder_pct = h["rainChance"]
-                if thunder_start is None:
-                    thunder_start = _fmt_ist(h["time"])
         if h.get("gustKph", 0) > gust_max:
             gust_max = h["gustKph"]
-            gust_start = _fmt_ist(h["time"])
+            gust_start = h["time"]
+        t_pct = h.get("thunderPct", 0)
+        if t_pct > thunder_pct:
+            thunder_pct = t_pct
+            thunder_start = h["time"]
 
     warnings = []
-    if rain_24h >= 64:
-        warnings.append({"type": "heavyRain", "level": "veryHeavy", "rainMm": round(rain_24h), "start": _fmt_ist(hours[0]["time"]) if hours else None})
-    elif rain_24h >= 25:
-        warnings.append({"type": "heavyRain", "level": "heavy", "rainMm": round(rain_24h), "start": _fmt_ist(hours[0]["time"]) if hours else None})
+    if rain_24h >= _RAIN_VERY_HEAVY_MM:
+        warnings.append({"type": "heavyRain", "level": "veryHeavy", "rainMm": round(rain_24h),
+                         "start": hours[0]["time"] if hours else None})
+    elif rain_24h >= _RAIN_HEAVY_MM:
+        warnings.append({"type": "heavyRain", "level": "heavy", "rainMm": round(rain_24h),
+                         "start": hours[0]["time"] if hours else None})
 
-    if gust_max >= 60 and gust_start:
+    # Daily rain warnings for future days
+    for d in days:
+        if d["date"] == today_str:
+            continue
+        rain = d["rainMm"]
+        if rain >= _RAIN_VERY_HEAVY_MM:
+            warnings.append({"type": "heavyRain", "level": "veryHeavy",
+                             "rainMm": round(rain), "date": d["date"]})
+        elif rain >= _RAIN_HEAVY_MM:
+            warnings.append({"type": "heavyRain", "level": "heavy",
+                             "rainMm": round(rain), "date": d["date"]})
+
+    if gust_max >= _GUST_WARNING_KPH and gust_start:
         warnings.append({"type": "strongWind", "gustKph": round(gust_max), "start": gust_start})
-
-    if thunder_pct >= 40 and thunder_start:
+    if thunder_pct >= _THUNDER_MIN_PCT and thunder_start:
         warnings.append({"type": "thunder", "chance": thunder_pct, "start": thunder_start})
 
     return warnings
 
 
 # ---------------------------------------------------------------------------
-# Public API
+# Build response
 # ---------------------------------------------------------------------------
 
-async def get_weather(lat: float, lng: float, session: AsyncSession) -> dict:
-    """
-    Return a WeatherReport for the given lat/lng.
-    Current snapshot: Google Weather API (if GOOGLE_WEATHER_API_KEY is set).
-    Hourly + daily forecast: Open-Meteo (always, free, no key needed).
-    Caches the combined result per ~2 km grid cell.
-    """
-    import asyncio
+def build_response(data: dict, cell: tuple, now: datetime, fetch_time: datetime,
+                   stale: bool) -> dict:
+    """Combine normalized weather data into the API response shape."""
+    _key, lat_g, lng_g = cell
+    now_ist = now.astimezone(_IST)
+    now_floored = now_ist.replace(minute=0, second=0, microsecond=0)
 
-    lat_g = round(lat, 2)
-    lng_g = round(lng, 2)
+    all_hours = data["hours"]
+    all_days = data["days"]
+
+    future_hours = [h for h in all_hours if _parse_ist(h["time"]) >= now_floored]
+    today_str = now_ist.strftime("%Y-%m-%d")
+    future_days = [d for d in all_days if d["date"] >= today_str][:5]
+
+    for h in future_hours:
+        t = _parse_ist(h["time"])
+        h["sprayOk"] = (
+            h["rainChance"] <= _SPRAY_MAX_RAIN_PCT
+            and h["gustKph"] <= _SPRAY_MAX_GUST_KPH
+            and _SPRAY_MIN_HOUR <= t.hour < _SPRAY_MAX_HOUR
+        )
+
+    spraying = _compute_spraying(future_hours, now_ist)
+    drying = _compute_drying(future_hours, now_ist)
+    fertilizer = _compute_fertilizer(future_hours, future_days, now_ist)
+    warnings = _compute_warnings(future_hours, future_days, now_ist)
+
+    cur = data["current"]
+    source = "google" if data.get("_googleCurrent") else "openmeteo"
+    fetched_at = fetch_time.astimezone(timezone.utc).isoformat()
+
+    out_hours = [
+        {
+            "time": h["time"],
+            "tempC": h["tempC"],
+            "rainChance": h["rainChance"],
+            "rainMm": h["rainMm"],
+            "condition": h["condition"],
+            "windKph": h["windKph"],
+            "gustKph": h["gustKph"],
+            "sprayOk": h["sprayOk"],
+        }
+        for h in future_hours
+    ]
+    out_days = [
+        {
+            "date": d["date"],
+            "maxC": d["maxC"],
+            "minC": d["minC"],
+            "rainChance": d["rainChance"],
+            "rainMm": d["rainMm"],
+            "condition": d["condition"],
+        }
+        for d in future_days
+    ]
+
+    return {
+        "source": source,
+        "cell": {"lat": lat_g, "lng": lng_g},
+        "stale": stale,
+        "fetchedAt": fetched_at,
+        "isSample": False,
+        "current": {
+            "time": cur["time"],
+            "tempC": cur["tempC"],
+            "feelsLikeC": cur["feelsLikeC"],
+            "condition": cur["condition"],
+            "humidity": cur["humidity"],
+            "windKph": cur["windKph"],
+            "gustKph": cur["gustKph"],
+            "rainChance": cur["rainChance"],
+        },
+        "rainLast24hMm": cur["rainLast24hMm"],
+        "hours": out_hours,
+        "days": out_days,
+        "tips": {
+            "spraying": spraying,
+            "drying": drying,
+            "fertilizer": fertilizer,
+        },
+        "warnings": warnings,
+        "officialWarnings": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Production fetcher
+# ---------------------------------------------------------------------------
+
+_WMO_TO_GOOGLE: dict[int, str] = {
+    0: "CLEAR", 1: "MOSTLY_CLEAR", 2: "PARTLY_CLOUDY", 3: "CLOUDY",
+    45: "FOG", 48: "FOG",
+    51: "DRIZZLE", 53: "DRIZZLE", 55: "DRIZZLE", 56: "DRIZZLE", 57: "DRIZZLE",
+    61: "LIGHT_RAIN", 63: "RAIN", 65: "HEAVY_RAIN",
+    71: "SNOW", 73: "SNOW", 75: "HEAVY_SNOW",
+    80: "RAIN_SHOWERS", 81: "RAIN_SHOWERS", 82: "HEAVY_RAIN_SHOWERS",
+    95: "SCATTERED_THUNDERSTORMS", 96: "SCATTERED_THUNDERSTORMS", 99: "SCATTERED_THUNDERSTORMS",
+}
+
+
+def _om_to_g_hour(times: list, hourly: dict, i: int) -> dict:
+    t_str = times[i]
+    try:
+        dt = datetime.strptime(t_str, "%Y-%m-%dT%H:%M")
+    except ValueError:
+        dt = datetime.now(_IST)
+    temp = (hourly.get("temperature_2m") or [])[i] if i < len(hourly.get("temperature_2m") or []) else 0
+    rain_pct = (hourly.get("precipitation_probability") or [])[i] or 0
+    rain_mm = (hourly.get("precipitation") or [])[i] or 0
+    code = int((hourly.get("weathercode") or [])[i] or 0)
+    wind = (hourly.get("windspeed_10m") or [])[i] or 0
+    gust = (hourly.get("windgusts_10m") or [])[i] or 0
+    hum = (hourly.get("relativehumidity_2m") or [])[i] or 0
+    return {
+        "displayDateTime": {
+            "year": dt.year, "month": dt.month, "day": dt.day,
+            "hours": dt.hour, "utcOffset": "19800s",
+        },
+        "isDaytime": 6 <= dt.hour < 18,
+        "weatherCondition": {"type": _WMO_TO_GOOGLE.get(code, "PARTLY_CLOUDY")},
+        "temperature": {"degrees": temp, "unit": "CELSIUS"},
+        "relativeHumidity": int(hum),
+        "precipitation": {
+            "probability": {"percent": int(rain_pct), "type": "RAIN"},
+            "qpf": {"quantity": float(rain_mm), "unit": "MILLIMETERS"},
+        },
+        "thunderstormProbability": 50 if code in (95, 96, 99) else 0,
+        "wind": {
+            "speed": {"value": float(wind), "unit": "KILOMETERS_PER_HOUR"},
+            "gust": {"value": float(gust), "unit": "KILOMETERS_PER_HOUR"},
+        },
+    }
+
+
+def _om_to_g_day(times: list, daily: dict, i: int) -> dict:
+    d_str = times[i]
+    try:
+        d = datetime.strptime(d_str, "%Y-%m-%d")
+    except ValueError:
+        d = datetime.now(_IST)
+    hi = (daily.get("temperature_2m_max") or [])[i] or 0
+    lo = (daily.get("temperature_2m_min") or [])[i] or 0
+    rain_pct = int((daily.get("precipitation_probability_max") or [])[i] or 0)
+    rain_mm = float((daily.get("precipitation_sum") or [])[i] or 0)
+    code = int((daily.get("weathercode") or [])[i] or 0)
+    cond_type = _WMO_TO_GOOGLE.get(code, "PARTLY_CLOUDY")
+    half = {
+        "weatherCondition": {"type": cond_type},
+        "relativeHumidity": 70,
+        "precipitation": {
+            "probability": {"percent": rain_pct},
+            "qpf": {"quantity": rain_mm / 2, "unit": "MILLIMETERS"},
+        },
+    }
+    return {
+        "displayDate": {"year": d.year, "month": d.month, "day": d.day},
+        "maxTemperature": {"degrees": float(hi)},
+        "minTemperature": {"degrees": float(lo)},
+        "daytimeForecast": half,
+        "nighttimeForecast": half,
+    }
+
+
+async def _fetch_open_meteo_as_google(lat: float, lng: float) -> tuple[dict, dict, dict]:
+    """Fetch Open-Meteo data and shape it like Google API responses."""
+    params = {
+        "latitude": lat, "longitude": lng,
+        "hourly": (
+            "temperature_2m,relativehumidity_2m,apparent_temperature,"
+            "precipitation_probability,precipitation,weathercode,"
+            "windspeed_10m,windgusts_10m"
+        ),
+        "daily": (
+            "temperature_2m_max,temperature_2m_min,"
+            "precipitation_probability_max,precipitation_sum,weathercode"
+        ),
+        "current_weather": "true",
+        "timezone": "Asia/Calcutta",
+        "forecast_days": 6,
+        "past_days": 1,
+        "windspeed_unit": "kmh",
+    }
+    async with httpx.AsyncClient(timeout=8) as client:
+        resp = await client.get(_OPEN_METEO_URL, params=params)
+        resp.raise_for_status()
+        raw = resp.json()
+
+    h_data = raw.get("hourly", {})
+    h_times = h_data.get("time", [])
+    g_hours = [_om_to_g_hour(h_times, h_data, i) for i in range(len(h_times))]
+
+    d_data = raw.get("daily", {})
+    d_times = d_data.get("time", [])
+    g_days = [_om_to_g_day(d_times, d_data, i) for i in range(len(d_times))]
+
+    return {}, {"forecastHours": g_hours}, {"forecastDays": g_days}
+
+
+async def fetch_google(lat: float, lng: float) -> tuple[dict, dict, dict]:
+    """Production fetcher: Open-Meteo for hourly/daily + Google for currentConditions (if key set)."""
+    no_current, hourly, daily = await _fetch_open_meteo_as_google(lat, lng)
+
+    api_key = getattr(settings, "GOOGLE_WEATHER_API_KEY", None)
+    if not api_key:
+        return no_current, hourly, daily
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(
+                _GOOGLE_CURRENT_URL,
+                params={"location.latitude": lat, "location.longitude": lng, "key": api_key},
+            )
+            if resp.status_code == 200:
+                return resp.json(), hourly, daily
+            logger.warning("Google currentConditions returned %s", resp.status_code)
+    except Exception as exc:
+        logger.warning("Google currentConditions fetch failed: %s", exc)
+
+    return no_current, hourly, daily
+
+
+# ---------------------------------------------------------------------------
+# Cache + public API
+# ---------------------------------------------------------------------------
+
+def _cache_minutes() -> int:
+    return getattr(settings, "WEATHER_CACHE_MINUTES", _CACHE_MINUTES_DEFAULT)
+
+
+async def farm_weather(session: AsyncSession, lat: float, lng: float,
+                       now: datetime, fetcher) -> dict:
+    """Return a WeatherReport for the given lat/lng, using the grid cell cache."""
+    cell = grid_cell(lat, lng)
+    _key, lat_g, lng_g = cell
 
     result = await session.execute(
         select(WeatherCache).where(
@@ -479,46 +649,50 @@ async def get_weather(lat: float, lng: float, session: AsyncSession) -> dict:
     )
     cached = result.scalar_one_or_none()
 
-    now = datetime.now(timezone.utc)
     cache_ttl = timedelta(minutes=_cache_minutes())
+    now_utc = now.astimezone(timezone.utc)
 
     if cached:
         fetched_at = cached.fetched_at
         if fetched_at.tzinfo is None:
             fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-        if (now - fetched_at) < cache_ttl:
-            try:
-                data = json.loads(cached.data_json)
-                data["stale"] = False
-                return data
-            except (json.JSONDecodeError, KeyError):
-                pass
+        age = now_utc - fetched_at.astimezone(timezone.utc)
 
-    # Fetch both sources in parallel; Google is optional.
+        if age < cache_ttl:
+            data = json.loads(cached.data_json)
+            return build_response(data, cell, now, fetched_at, stale=False)
+
+        try:
+            raw = await fetcher(lat_g, lng_g)
+            data = normalize(*raw)
+        except Exception as exc:
+            if age < timedelta(hours=_MAX_STALE_HOURS):
+                data = json.loads(cached.data_json)
+                return build_response(data, cell, now, fetched_at, stale=True)
+            raise WeatherSourceError(
+                f"Weather data is too stale ({age}) and refresh failed: {exc}"
+            ) from exc
+
+        cached.data_json = json.dumps(data)
+        cached.fetched_at = now_utc
+        await session.commit()
+        return build_response(data, cell, now, now_utc, stale=False)
+
     try:
-        raw, google_current = await asyncio.gather(
-            _fetch_open_meteo(lat_g, lng_g),
-            _fetch_google_current(lat_g, lng_g),
-        )
+        raw = await fetcher(lat_g, lng_g)
+        data = normalize(*raw)
     except Exception as exc:
-        logger.error("weather_service: Open-Meteo fetch failed: %s", exc)
-        if cached:
-            try:
-                data = json.loads(cached.data_json)
-                data["stale"] = True
-                return data
-            except (json.JSONDecodeError, KeyError):
-                pass
-        raise
+        raise WeatherSourceError(f"Weather fetch failed: {exc}") from exc
 
-    report = build_report(raw, now, google_current=google_current)
-    report_json = json.dumps(report)
-
-    if cached:
-        cached.data_json = report_json
-        cached.fetched_at = now
-    else:
-        session.add(WeatherCache(lat_grid=lat_g, lng_grid=lng_g, fetched_at=now, data_json=report_json))
+    session.add(WeatherCache(
+        lat_grid=lat_g, lng_grid=lng_g,
+        fetched_at=now_utc, data_json=json.dumps(data),
+    ))
     await session.commit()
+    return build_response(data, cell, now, now_utc, stale=False)
 
-    return report
+
+async def get_weather(lat: float, lng: float, session: AsyncSession) -> dict:
+    """Backwards-compatible wrapper used by the router."""
+    now = datetime.now(timezone.utc)
+    return await farm_weather(session, lat, lng, now=now, fetcher=fetch_google)

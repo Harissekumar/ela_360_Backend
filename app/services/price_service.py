@@ -1,6 +1,7 @@
 """Fetches and stores cardamom auction prices from the Spices Board public page."""
 import logging
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from typing import Optional
 
@@ -12,14 +13,36 @@ from app.db.price_models import AuctionPrice
 
 logger = logging.getLogger(__name__)
 
-_SPICES_BOARD_URL = (
-    "https://www.indianspices.com/marketing/price/domestic/daily-price.html"
+SPICES_BOARD_DAILY_PRICE_URL = (
+    "https://www.indianspices.com/marketing/price/domestic/daily-price-small.html"
 )
 _USER_AGENT = "Ela360/1.0 (cardamom farmer app; +https://ela360.app)"
 _CROP = "small_cardamom"
 _MAX_PRICE_RS = 20_000.0
-# How many past days to request on each refresh (server keeps ~30 days visible).
 _FETCH_DAYS = 30
+
+
+# ---------------------------------------------------------------------------
+# Result types
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ParsedAuction:
+    auction_date: date
+    auctioneer: str
+    lots: Optional[int]
+    qty_arrived_kg: Optional[float]
+    qty_sold_kg: Optional[float]
+    max_price: float
+    min_price: float
+    avg_price: float
+
+
+@dataclass
+class ParseResult:
+    table_found: bool
+    auctions: list = field(default_factory=list)
+    rejected: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -27,12 +50,9 @@ _FETCH_DAYS = 30
 # ---------------------------------------------------------------------------
 
 class _TableParser(HTMLParser):
-    """Pulls every <td>/<th> from every top-level table, tracking nesting depth
-    so inner tables (e.g. layout wrappers) don't corrupt the outer row."""
-
     def __init__(self):
         super().__init__()
-        self._depth = 0          # nesting depth
+        self._depth = 0
         self.in_row = False
         self.in_cell = False
         self.rows: list[list[str]] = []
@@ -74,25 +94,19 @@ def _normalise_header(h: str) -> str:
 
 
 _HEADER_MAP = {
-    # date
     "date of auction": "date",
     "date": "date",
-    # auctioneer
     "auctioneer": "auctioneer",
-    # lots
     "no of lots": "lots",
     "noof lots": "lots",
     "lots": "lots",
-    # arrived
     "total qty arrived kgs": "arrived",
     "qty arrived kgs": "arrived",
     "qty arrived kg": "arrived",
     "total qty arrived": "arrived",
-    # sold
     "qty sold kgs": "sold",
     "qty sold kg": "sold",
     "qty sold": "sold",
-    # prices — include "rskg" suffix variants from the actual page headers
     "maxprice": "max",
     "max price": "max",
     "maxprice rskg": "max",
@@ -110,16 +124,19 @@ _HEADER_MAP = {
 }
 
 
-def parse_auction_table(html: str) -> list[dict]:
-    """Parse the Spices Board HTML and return a list of raw row dicts."""
+def parse_auction_table(html: str, today: Optional[date] = None) -> ParseResult:
+    """Parse the Spices Board HTML and return a ParseResult."""
+    if today is None:
+        today = date.today()
+    ten_years_ago = date(today.year - 10, today.month, today.day)
+
     parser = _TableParser()
     parser.feed(html)
 
     if not parser.rows:
         logger.warning("price_service: no table rows found in HTML")
-        return []
+        return ParseResult(table_found=False)
 
-    # Find the header row (first row that contains a recognisable key).
     header_row_idx = None
     col_map: dict[int, str] = {}
     for i, row in enumerate(parser.rows):
@@ -135,36 +152,34 @@ def parse_auction_table(html: str) -> list[dict]:
 
     if header_row_idx is None:
         logger.warning("price_service: could not find header row in table")
-        return []
+        return ParseResult(table_found=False)
 
-    rows_out = []
-    today = date.today()
-    ten_years_ago = date(today.year - 10, today.month, today.day)
+    auctions: list[ParsedAuction] = []
+    rejected: list[str] = []
 
-    for row in parser.rows[header_row_idx + 1 :]:
+    for row in parser.rows[header_row_idx + 1:]:
         d: dict[str, str] = {}
-        for j, field in col_map.items():
+        for j, field_name in col_map.items():
             if j < len(row):
-                d[field] = row[j].strip()
+                d[field_name] = row[j].strip()
 
         if not d.get("date") or not d.get("avg"):
             continue
 
-        # Parse date  "11-Dec-2026"
         try:
             auction_date = datetime.strptime(d["date"], "%d-%b-%Y").date()
         except ValueError:
             try:
                 auction_date = datetime.strptime(d["date"], "%d/%m/%Y").date()
             except ValueError:
-                logger.debug("price_service: unparseable date %r, skipping", d["date"])
+                logger.debug("price_service: unparseable date %r", d["date"])
                 continue
 
         if auction_date > today:
-            logger.debug("price_service: future date %s, skipping", auction_date)
+            rejected.append(f"future date: {auction_date}")
             continue
         if auction_date < ten_years_ago:
-            logger.debug("price_service: date too old %s, skipping", auction_date)
+            rejected.append(f"date too old: {auction_date}")
             continue
 
         def _float(key: str) -> Optional[float]:
@@ -188,7 +203,9 @@ def parse_auction_table(html: str) -> list[dict]:
         if avg is None or max_ is None or min_ is None:
             continue
         if not (0 < min_ <= avg <= max_):
-            logger.debug("price_service: invalid price range min=%s avg=%s max=%s", min_, avg, max_)
+            rejected.append(
+                f"prices out of order: min={min_} avg={avg} max={max_} ({d.get('auctioneer', '?')})"
+            )
             continue
         if max_ > _MAX_PRICE_RS:
             logger.debug("price_service: max price %s above ceiling, skipping", max_)
@@ -197,82 +214,105 @@ def parse_auction_table(html: str) -> list[dict]:
         arrived = _float("arrived")
         sold = _float("sold")
         if arrived is not None and sold is not None and sold > arrived:
-            sold = arrived  # defensive clamp
+            sold = arrived
 
         auctioneer = d.get("auctioneer", "").strip() or "Unknown"
+        auctions.append(ParsedAuction(
+            auction_date=auction_date,
+            auctioneer=auctioneer,
+            lots=_int("lots"),
+            qty_arrived_kg=arrived,
+            qty_sold_kg=sold,
+            max_price=max_,
+            min_price=min_,
+            avg_price=avg,
+        ))
 
-        rows_out.append(
-            {
-                "auction_date": auction_date,
-                "auctioneer": auctioneer,
-                "lots": _int("lots"),
-                "qty_arrived_kg": arrived,
-                "qty_sold_kg": sold,
-                "max_price": max_,
-                "min_price": min_,
-                "avg_price": avg,
-            }
-        )
-
-    return rows_out
+    return ParseResult(table_found=True, auctions=auctions, rejected=rejected)
 
 
 # ---------------------------------------------------------------------------
-# Fetch + store
+# Network fetch
 # ---------------------------------------------------------------------------
 
-async def fetch_and_store(session: AsyncSession) -> int:
-    """Fetch the Spices Board page and insert any new rows. Returns inserted count."""
+async def fetch_page(url: str = SPICES_BOARD_DAILY_PRICE_URL) -> str:
+    """Fetch the Spices Board price page and return its HTML."""
+    from_date = date.today().replace(day=1)  # rough start; server filters
     today = date.today()
-    from_date = today - timedelta(days=_FETCH_DAYS)
     form_data = {
         "aname": "",
         "searchfdate": from_date.strftime("%d-%m-%Y"),
         "searchtdate": today.strftime("%d-%m-%Y"),
         "button": "Search",
     }
-    try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp = await client.post(
-                _SPICES_BOARD_URL,
-                data=form_data,
-                headers={
-                    "User-Agent": _USER_AGENT,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
-            resp.raise_for_status()
-            html = resp.text
-    except Exception as exc:
-        logger.error("price_service: fetch failed: %s", exc)
-        raise
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        resp = await client.post(
+            url,
+            data=form_data,
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        resp.raise_for_status()
+        return resp.text
 
-    rows = parse_auction_table(html)
-    if not rows:
-        logger.warning("price_service: no valid rows parsed")
-        return 0
 
+# ---------------------------------------------------------------------------
+# Save + combined fetch-and-store
+# ---------------------------------------------------------------------------
+
+async def save_auctions(session: AsyncSession, auctions: list[ParsedAuction]) -> int:
+    """Insert new auction rows; skip duplicates. Returns count inserted. Does not commit."""
     inserted = 0
-    for row in rows:
+    for a in auctions:
         try:
             exists = await session.scalar(
                 select(AuctionPrice.id).where(
                     AuctionPrice.crop == _CROP,
-                    AuctionPrice.auction_date == row["auction_date"],
-                    AuctionPrice.auctioneer == row["auctioneer"],
+                    AuctionPrice.auction_date == a.auction_date,
+                    AuctionPrice.auctioneer == a.auctioneer,
                 )
             )
             if exists is not None:
                 continue
-            session.add(AuctionPrice(crop=_CROP, fetched_at=datetime.now(timezone.utc), **row))
+            session.add(AuctionPrice(
+                crop=_CROP,
+                fetched_at=datetime.now(timezone.utc),
+                auction_date=a.auction_date,
+                auctioneer=a.auctioneer,
+                lots=a.lots,
+                qty_arrived_kg=a.qty_arrived_kg,
+                qty_sold_kg=a.qty_sold_kg,
+                max_price=a.max_price,
+                min_price=a.min_price,
+                avg_price=a.avg_price,
+            ))
             inserted += 1
         except Exception as exc:
-            logger.warning("price_service: insert failed for row %s: %s", row, exc)
-
+            logger.warning("price_service: insert failed: %s", exc)
     if inserted:
-        await session.commit()
         logger.info("price_service: inserted %d new rows", inserted)
     return inserted
+
+
+async def fetch_and_store(session: AsyncSession) -> tuple[int, bool]:
+    """Fetch the Spices Board page, parse it, save new rows. Returns (inserted, table_found)."""
+    try:
+        html = await fetch_page()
+    except Exception as exc:
+        logger.error("price_service: fetch failed: %s", exc)
+        raise
+
+    result = parse_auction_table(html)
+    if not result.table_found or not result.auctions:
+        logger.warning("price_service: no valid rows parsed (table_found=%s)", result.table_found)
+        return 0, result.table_found
+
+    n = await save_auctions(session, result.auctions)
+    if n > 0:
+        await session.commit()
+    return n, result.table_found
 
 
 # ---------------------------------------------------------------------------
@@ -294,16 +334,17 @@ async def get_latest(session: AsyncSession) -> Optional[dict]:
     latest_date = rows[0].auction_date
     latest_rows = [r for r in rows if r.auction_date == latest_date]
 
-    # Previous auction day
     prev_rows = [r for r in rows if r.auction_date < latest_date]
     prev_date = prev_rows[0].auction_date if prev_rows else None
     prev_day_rows = [r for r in prev_rows if r.auction_date == prev_date] if prev_date else []
 
     return {
+        "crop": _CROP,
         "day": _day_summary(latest_date, latest_rows),
         "auctions": [_auction_dict(r) for r in latest_rows],
         "previousDay": _day_summary(prev_date, prev_day_rows) if prev_day_rows else None,
         "changeFromPrevious": _change(latest_rows, prev_day_rows),
+        "source": "Spices Board e-auction",
     }
 
 
@@ -313,24 +354,22 @@ async def get_history(session: AsyncSession, days: int) -> dict:
         select(AuctionPrice)
         .where(AuctionPrice.crop == _CROP)
         .order_by(AuctionPrice.auction_date.desc())
-        .limit(days * 4)  # up to 4 auctions/day is plenty
+        .limit(days * 4)
     )
     rows = result.scalars().all()
 
-    # Group by date
     by_date: dict[date, list[AuctionPrice]] = {}
     for r in rows:
         by_date.setdefault(r.auction_date, []).append(r)
 
     dates_sorted = sorted(by_date.keys())
-    # Trim to `days` unique days
     if len(dates_sorted) > days:
         dates_sorted = dates_sorted[-days:]
 
     points = [_day_summary(d, by_date[d]) for d in dates_sorted]
     auctions = [_auction_dict(r) for d in reversed(dates_sorted) for r in by_date[d]]
 
-    return {"points": points, "auctions": auctions}
+    return {"crop": _CROP, "days": days, "points": points, "auctions": auctions}
 
 
 # ---------------------------------------------------------------------------

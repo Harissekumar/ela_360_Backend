@@ -25,7 +25,7 @@ async def run_forever():
 async def _refresh_once():
     try:
         async with async_session_factory() as session:
-            inserted = await fetch_and_store(session)
+            inserted, _ = await fetch_and_store(session)
             logger.info("price_refresher: refresh done, %d new rows", inserted)
     except Exception as exc:
         logger.error("price_refresher: refresh failed: %s", exc)

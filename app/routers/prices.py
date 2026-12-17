@@ -22,7 +22,7 @@ async def latest_price(session: AsyncSession = Depends(get_db_session)):
 
 @router.get("/cardamom/history")
 async def price_history(
-    days: int = Query(default=30, ge=1, le=366),
+    days: int = Query(default=30, ge=1, le=1095),
     session: AsyncSession = Depends(get_db_session),
 ):
     return await price_service.get_history(session, days)
@@ -33,8 +33,8 @@ async def refresh_prices(session: AsyncSession = Depends(get_db_session)):
     if settings.APP_ENV != "development":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only available in development.")
     try:
-        inserted = await price_service.fetch_and_store(session)
-        return {"inserted": inserted}
+        new, table_found = await price_service.fetch_and_store(session)
+        return {"new": new, "tableFound": table_found}
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
