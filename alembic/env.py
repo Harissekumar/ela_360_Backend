@@ -8,7 +8,8 @@ from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
-from app.db.models import Base
+from app.db.models import Base  # noqa: F401
+from app.db import geo_models, price_models, user_models, weather_models  # noqa: F401 — register all tables
 
 
 def run_migrations(connection: Connection) -> None:
