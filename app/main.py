@@ -1,4 +1,5 @@
 """Main FastAPI Application for Ela 360 Voice AI & Financial Ledger Service."""
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI, Request, status
@@ -8,9 +9,14 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.db.session import engine
+from app.db import price_models, weather_models  # noqa: F401 — register tables with Base
+from app.db.session import Base
 from app.routers.bills import router as bills_router
+from app.routers.prices import router as prices_router
 from app.routers.transactions import router as transactions_router
 from app.routers.voice import router as voice_router
+from app.routers.weather import router as weather_router
+from app.services.price_refresher import run_forever as price_refresh_forever
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,15 +27,17 @@ logger = logging.getLogger("ela360_api")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Check database connectivity. Alembic manages schema changes separately."""
+    """Check DB connectivity; for SQLite create tables automatically."""
     try:
         async with engine.connect() as connection:
-            if connection.dialect.name == "postgresql":
+            if connection.dialect.name == "postgresql" and settings.APP_ENV != "development":
                 revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
                 if revision is None:
                     raise RuntimeError("Run Alembic migrations before starting FastAPI.")
-            else:
-                await connection.execute(text("SELECT 1"))
+            # Always create any missing tables in development (safe: checkfirst=True by default).
+            await connection.run_sync(Base.metadata.create_all)
+        # Start background price refresh.
+        asyncio.create_task(price_refresh_forever())
         yield
     finally:
         await engine.dispose()
@@ -67,6 +75,8 @@ async def health_check():
 app.include_router(voice_router, prefix="/api/v1")
 app.include_router(transactions_router, prefix="/api/v1")
 app.include_router(bills_router, prefix="/api/v1")
+app.include_router(prices_router, prefix="/api/v1")
+app.include_router(weather_router, prefix="/api/v1")
 
 
 @app.exception_handler(Exception)

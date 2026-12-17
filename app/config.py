@@ -37,6 +37,13 @@ class Settings(BaseSettings):
     # CORS & Security
     CORS_ORIGINS: List[str] = ["*"]
     
+    # Auction prices
+    PRICE_REFRESH_MINUTES: int = 120  # 0 = off (use Cloud Scheduler in production)
+
+    # Weather
+    GOOGLE_WEATHER_API_KEY: Optional[str] = None
+    WEATHER_CACHE_MINUTES: int = 60   # re-fetch from Google after this many minutes
+
     # Business Logic Rules
     UNDO_WINDOW_MINUTES: int = 10
     MAX_RECORDING_DURATION_SECONDS: int = 60
